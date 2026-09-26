@@ -33,9 +33,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # Install the Claude CLI globally so `claude` is on PATH for the runtime user.
-# Default to `latest` so a fresh build picks up new releases; release builds
-# can pin via `--build-arg CLAUDE_CLI_VERSION=x.y.z` for reproducibility.
-ARG CLAUDE_CLI_VERSION=latest
+# Pinned: grunt rebuilds the image only when this file changes, so a new model
+# that needs a newer CLI needs this version raised (Opus 5.5 needs >= 2.1.280).
+ARG CLAUDE_CLI_VERSION=2.1.283
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CLI_VERSION} \
  && npm cache clean --force
 
