@@ -133,6 +133,26 @@ ENV CARGO_NET_RETRY=5 \
     CARGO_TERM_COLOR=never \
     RUST_BACKTRACE=1
 
+# Install a local S3-compatible object store and a Redis server so task agents
+# can run services that depend on them end to end inside the container (there
+# is no Docker socket here, so they cannot be pulled as sidecars). Neither is
+# started by default; a task starts what it needs, for example:
+#   redis-server --daemonize yes --port 6379
+#   weed server -dir=/tmp/weed -ip=127.0.0.1 -s3 -s3.port=8333 >/tmp/weed.log 2>&1 &
+# SeaweedFS is a single static binary whose S3 gateway speaks path-style S3 and
+# accepts any credentials unless configured otherwise. jq is for JSON handling
+# in task scripts.
+ARG SEAWEEDFS_VERSION=4.48
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends jq redis-server \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL https://github.com/seaweedfs/seaweedfs/releases/download/${SEAWEEDFS_VERSION}/linux_amd64.tar.gz \
+        -o /tmp/weed.tar.gz \
+ && tar -C /usr/local/bin -xzf /tmp/weed.tar.gz weed \
+ && rm /tmp/weed.tar.gz \
+ && chmod 0755 /usr/local/bin/weed \
+ && weed version && redis-server --version && jq --version
+
 # Install the PostgreSQL server + client so task agents can verify database
 # work (knex migrations, service tests) against a real Postgres. A throwaway
 # cluster is initialized at build time (below, as the runtime user) and
