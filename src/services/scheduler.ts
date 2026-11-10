@@ -1,6 +1,6 @@
 import { Knex } from "knex";
 import * as os from "os";
-import { IAppSecrets } from "../interfaces";
+import { ClaudeLimit, IAppSecrets } from "../interfaces";
 import { getActiveRepos } from "../db/repos";
 import {
   claimNextPendingLeafTask,
@@ -13,6 +13,11 @@ import { runTask } from "./taskRunner";
 import { refreshDockerState } from "./dockerProbe";
 import { getWeeklyTokens } from "../db/usageAggregations";
 import { getSettings } from "../db/settings";
+import {
+  enterUsagePause,
+  getUsagePause,
+  noteSuccessfulRun,
+} from "./usagePause";
 
 const LEASE_SECONDS = 30 * 60;
 const MAX_ATTEMPTS = 3;
@@ -97,6 +102,104 @@ export async function buildWorkQueue(
 
 let isRunning = false;
 
+// One scheduler tick: probe Docker, tidy parents and expired leases, then
+// claim and run at most one task — unless a Claude usage limit pause is in
+// force, in which case nothing is claimed until it expires.
+export async function runCycle(
+  db: Knex,
+  secrets: IAppSecrets,
+  interval: number
+): Promise<void> {
+  if (isRunning) {
+    console.log("[scheduler] Previous cycle still running, skipping tick.");
+    return;
+  }
+  isRunning = true;
+  try {
+    // Probe Docker before doing any task work. If Docker isn't reachable,
+    // every task would fail at `docker run` time anyway, so we pause the
+    // worker (skip the tick) rather than burn through retry budgets while
+    // the daemon is down. The next tick re-probes; once Docker is back the
+    // scheduler resumes automatically with no operator intervention.
+    const dockerState = await refreshDockerState({ force: true });
+    if (!dockerState.available) {
+      console.log(
+        `[scheduler] Docker unavailable — pausing worker. ${
+          dockerState.error ?? ""
+        }`.trim()
+      );
+      return;
+    }
+
+    const repos = await getActiveRepos(db);
+    for (const repo of repos) {
+      await autoCompleteParentTasks(db, repo.id, repo.on_parent_child_fail);
+      const reclaimed = await reclaimExpiredLeaseTasks(db, repo.id, MAX_ATTEMPTS);
+      if (reclaimed.resetToPending > 0 || reclaimed.markedFailed > 0) {
+        console.log(
+          `[scheduler] Reclaimed expired-lease tasks for repo ${repo.id}: ${reclaimed.resetToPending} reset to pending, ${reclaimed.markedFailed} marked failed.`
+        );
+      }
+    }
+
+    // A usage limit lasts hours; claiming now would only hit it again. The
+    // pause lives in app_settings, so it also holds across a restart and
+    // clears itself once it expires.
+    const pause = await getUsagePause(db);
+    if (pause) {
+      console.log(
+        `[scheduler] Paused for usage limit until ${pause.pausedUntil.toISOString()}`
+      );
+      return;
+    }
+
+    const workQueue = await buildWorkQueue(db, WORKER_ID, LEASE_SECONDS);
+
+    for (const { repoId, taskId } of workQueue) {
+      // Wrap each runTask so a single task's runtime rejection (e.g. a git
+      // error) doesn't propagate through setInterval and trip the
+      // process-wide uncaughtException handler. The DB lease + retry
+      // accounting are owned by runTask itself; logging here is enough.
+      let result: Awaited<ReturnType<typeof runTask>>;
+      // Cast keeps TS from narrowing to null — onLimit assigns it in a closure.
+      let limit = null as ClaudeLimit | null;
+      try {
+        result = await runTask(db, secrets, repoId, taskId, {
+          onLimit: (l) => {
+            limit = l;
+          },
+        });
+      } catch (err) {
+        console.error(
+          `[scheduler] Task ${taskId} (repo ${repoId}) crashed:`,
+          (err as Error).message
+        );
+        continue;
+      }
+      if (limit) {
+        const pause = await enterUsagePause(db, limit);
+        console.log(
+          `[scheduler] Task ${taskId} hit a ${pause.kind} limit. Paused for usage limit until ${pause.pausedUntil.toISOString()}`
+        );
+      } else if (result === "success") {
+        noteSuccessfulRun();
+      }
+      if (result === "halted") {
+        console.log(
+          `[scheduler] Task halted for repo ${repoId}, task ${taskId}. Stopping cycle.`
+        );
+        break;
+      }
+    }
+
+    console.log(
+      `[scheduler] Cycle complete. Next run in ${interval}s`
+    );
+  } finally {
+    isRunning = false;
+  }
+}
+
 export function startScheduler(db: Knex, secrets: IAppSecrets): void {
   if (secrets.IS_WORKER !== "true") {
     console.log("[scheduler] This is not a worker — task execution disabled on this instance.");
@@ -105,72 +208,7 @@ export function startScheduler(db: Knex, secrets: IAppSecrets): void {
   const parsed = parseInt(secrets.POLL_INTERVAL_SECONDS ?? "300", 10);
   const interval = Number.isFinite(parsed) && parsed > 0 ? parsed : 300;
 
-  async function runCycle(): Promise<void> {
-    if (isRunning) {
-      console.log("[scheduler] Previous cycle still running, skipping tick.");
-      return;
-    }
-    isRunning = true;
-    try {
-      // Probe Docker before doing any task work. If Docker isn't reachable,
-      // every task would fail at `docker run` time anyway, so we pause the
-      // worker (skip the tick) rather than burn through retry budgets while
-      // the daemon is down. The next tick re-probes; once Docker is back the
-      // scheduler resumes automatically with no operator intervention.
-      const dockerState = await refreshDockerState({ force: true });
-      if (!dockerState.available) {
-        console.log(
-          `[scheduler] Docker unavailable — pausing worker. ${
-            dockerState.error ?? ""
-          }`.trim()
-        );
-        return;
-      }
-
-      const repos = await getActiveRepos(db);
-      for (const repo of repos) {
-        await autoCompleteParentTasks(db, repo.id, repo.on_parent_child_fail);
-        const reclaimed = await reclaimExpiredLeaseTasks(db, repo.id, MAX_ATTEMPTS);
-        if (reclaimed.resetToPending > 0 || reclaimed.markedFailed > 0) {
-          console.log(
-            `[scheduler] Reclaimed expired-lease tasks for repo ${repo.id}: ${reclaimed.resetToPending} reset to pending, ${reclaimed.markedFailed} marked failed.`
-          );
-        }
-      }
-
-      const workQueue = await buildWorkQueue(db, WORKER_ID, LEASE_SECONDS);
-
-      for (const { repoId, taskId } of workQueue) {
-        // Wrap each runTask so a single task's runtime rejection (e.g. a git
-        // error) doesn't propagate through setInterval and trip the
-        // process-wide uncaughtException handler. The DB lease + retry
-        // accounting are owned by runTask itself; logging here is enough.
-        let result: Awaited<ReturnType<typeof runTask>>;
-        try {
-          result = await runTask(db, secrets, repoId, taskId);
-        } catch (err) {
-          console.error(
-            `[scheduler] Task ${taskId} (repo ${repoId}) crashed:`,
-            (err as Error).message
-          );
-          continue;
-        }
-        if (result === "halted") {
-          console.log(
-            `[scheduler] Task halted for repo ${repoId}, task ${taskId}. Stopping cycle.`
-          );
-          break;
-        }
-      }
-
-      console.log(
-        `[scheduler] Cycle complete. Next run in ${interval}s`
-      );
-    } finally {
-      isRunning = false;
-    }
-  }
-
-  runCycle();
-  setInterval(runCycle, interval * 1000);
+  const tick = () => runCycle(db, secrets, interval);
+  tick();
+  setInterval(tick, interval * 1000);
 }

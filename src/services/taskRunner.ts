@@ -1,6 +1,6 @@
 import { Knex } from "knex";
 import * as path from "path";
-import { IAppSecrets, TaskPayload } from "../interfaces";
+import { ClaudeLimit, IAppSecrets, TaskPayload } from "../interfaces";
 import * as secrets from "../secrets";
 import { getRepoById } from "../db/repos";
 import { buildMountManifest } from "./mountManifest";
@@ -11,6 +11,7 @@ import {
   getTasksByRepoId,
   renewTaskLease,
   resolveTaskModel,
+  releaseTaskLease,
 } from "../db/tasks";
 import { getCriteriaByTaskId } from "../db/acceptanceCriteria";
 import { recordEvent } from "../db/taskEvents";
@@ -35,11 +36,18 @@ const MAX_ATTEMPTS = 3;
 const LEASE_SECONDS = 30 * 60;
 const LEASE_RENEWAL_INTERVAL_MS = 60 * 1000;
 
+export interface RunTaskOptions {
+  // Called when the Claude run stopped on a usage / rate limit. The scheduler
+  // uses it to pause claiming until the limit resets.
+  onLimit?: (limit: ClaudeLimit) => void;
+}
+
 export async function runTask(
   db: Knex,
   config: IAppSecrets,
   repoId: number,
-  taskId: number
+  taskId: number,
+  options: RunTaskOptions = {}
 ): Promise<"success" | "failed" | "halted"> {
   // 1. Load task and repo
   const task = await getTaskById(db, taskId);
@@ -81,7 +89,7 @@ export async function runTask(
   }, LEASE_RENEWAL_INTERVAL_MS);
 
   try {
-    return await runTaskBody(db, config, repoId, task, repo);
+    return await runTaskBody(db, config, repoId, task, repo, options);
   } finally {
     clearInterval(renewalTimer);
   }
@@ -92,7 +100,8 @@ async function runTaskBody(
   config: IAppSecrets,
   repoId: number,
   task: NonNullable<Awaited<ReturnType<typeof getTaskById>>>,
-  repo: NonNullable<Awaited<ReturnType<typeof getRepoById>>>
+  repo: NonNullable<Awaited<ReturnType<typeof getRepoById>>>,
+  options: RunTaskOptions
 ): Promise<"success" | "failed" | "halted"> {
   // 2. Load acceptance criteria
   const criteria = await getCriteriaByTaskId(db, task.id);
@@ -208,6 +217,7 @@ async function runTaskBody(
       output: claudeOutput,
       notes: agentNotes = [],
       usage: agentUsage = null,
+      limit = null,
     } = await runClaudeOnTask({
       workDir,
       taskPayload,
@@ -386,6 +396,27 @@ async function runTaskBody(
         }
         return "failed";
       }
+    }
+
+    // A usage / rate limit is not the task's fault: hand it back to the queue
+    // without spending the attempt or firing the failed webhook, and halt so
+    // the scheduler stops the cycle and waits the limit out. Mirrors the
+    // Docker-down path above.
+    if (limit) {
+      const resetAt = limit.resetAt ? limit.resetAt.toISOString() : null;
+      console.log(
+        `[taskRunner] Task #${task.id} hit a ${limit.kind} limit on attempt ${attempt}` +
+          (resetAt ? ` (resets ${resetAt})` : "") +
+          " — releasing without spending the attempt."
+      );
+      await releaseTaskLease(db, task.id);
+      await recordEvent(db, task.id, "rate_limited", {
+        kind: limit.kind,
+        resetAt,
+        attempt,
+      });
+      if (options.onLimit) options.onLimit(limit);
+      return "halted";
     }
 
     // 11/12. On failure

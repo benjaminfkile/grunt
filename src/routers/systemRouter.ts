@@ -3,6 +3,7 @@ import { getDb } from "../db/db";
 import { getActiveWorkers } from "../db/workers";
 import { WORKER_ID, evaluateCapStatus } from "../services/scheduler";
 import { isPullWorkerPaused, setPullWorkerPaused } from "../db/appSettings";
+import { getUsagePause } from "../services/usagePause";
 import {
   getRunnerImageState,
   RUNNER_IMAGE_NAME,
@@ -18,6 +19,8 @@ const systemRouter = express.Router();
  * GET /api/system/worker-status
  * Returns the running mode (worker vs orchestrator-only) for this instance and
  * the list of currently active workers across the cluster (active task + lease).
+ * paused_until / pause_reason report a Claude usage-limit pause (both null
+ * when the scheduler is free to claim work).
  */
 systemRouter.get("/worker-status", async (_req: Request, res: Response) => {
   try {
@@ -38,10 +41,14 @@ systemRouter.get("/worker-status", async (_req: Request, res: Response) => {
       is_self: isWorker && row.worker_id === WORKER_ID,
     }));
 
+    const pause = await getUsagePause(db);
+
     return res.status(200).json({
       mode: isWorker ? "worker" : "orchestrator",
       this_worker_id: isWorker ? WORKER_ID : null,
       active_workers,
+      paused_until: pause ? pause.pausedUntil.toISOString() : null,
+      pause_reason: pause ? pause.kind : null,
     });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });

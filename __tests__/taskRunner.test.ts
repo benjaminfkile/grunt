@@ -26,6 +26,7 @@ jest.mock("../src/db/tasks", () => ({
   getTasksByRepoId: jest.fn(),
   renewTaskLease: jest.fn(),
   resolveTaskModel: jest.fn(),
+  releaseTaskLease: jest.fn(),
 }));
 
 jest.mock("../src/db/acceptanceCriteria", () => ({
@@ -100,6 +101,7 @@ import {
   getTasksByRepoId,
   renewTaskLease,
   resolveTaskModel,
+  releaseTaskLease,
 } from "../src/db/tasks";
 import { getCriteriaByTaskId } from "../src/db/acceptanceCriteria";
 import { recordEvent } from "../src/db/taskEvents";
@@ -131,6 +133,7 @@ const getChildTasksMock = getChildTasks as jest.Mock;
 const getTasksByRepoIdMock = getTasksByRepoId as jest.Mock;
 const renewTaskLeaseMock = renewTaskLease as jest.Mock;
 const resolveTaskModelMock = resolveTaskModel as jest.Mock;
+const releaseTaskLeaseMock = releaseTaskLease as jest.Mock;
 const recordEventMock = recordEvent as jest.Mock;
 const getNotesForTaskMock = getNotesForTask as jest.Mock;
 const createNoteMock = createNote as jest.Mock;
@@ -1768,5 +1771,160 @@ describe("runTask finalize error handling (task #26)", () => {
       ([, id, data]) => id === 42 && data?.status === "done"
     );
     expect(setDone).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task #787: a run that stops on a Claude usage / rate limit must not burn an
+// attempt. The task goes back to the queue, a rate_limited event is recorded,
+// and runTask halts so the scheduler can pause.
+// ---------------------------------------------------------------------------
+describe("runTask usage / rate limits", () => {
+  const localFolderRepo = {
+    id: 1,
+    owner: null,
+    repo_name: null,
+    active: true,
+    base_branch: "main",
+    base_branch_parent: "main",
+    require_pr: false,
+    git_pat: null, git_provider: "github", ado_project: null,
+    is_local_folder: true,
+    local_path: "/tmp/repo",
+    created_at: new Date(),
+  };
+
+  const baseTask = {
+    id: 42,
+    repo_id: 1,
+    parent_id: null,
+    title: "leaf",
+    description: "",
+    order_position: 0,
+    status: "active",
+    retry_count: 1,
+    pr_url: null,
+    worker_id: "host:123",
+    leased_until: new Date(),
+    created_at: new Date(),
+  };
+
+  const secrets: any = { REPOS_PATH: "/tmp" };
+  const resetAt = new Date("2026-11-10T21:00:00Z");
+
+  beforeEach(() => {
+    getTaskByIdMock.mockResolvedValue(baseTask);
+    getRepoByIdMock.mockResolvedValue(localFolderRepo);
+    getCriteriaMock.mockResolvedValue([]);
+    updateTaskMock.mockResolvedValue(baseTask);
+    releaseTaskLeaseMock.mockResolvedValue(undefined);
+  });
+
+  it("returns 'halted' without incrementing retry_count or marking the task failed", async () => {
+    runClaudeMock.mockResolvedValue({
+      success: false,
+      output: "Claude AI usage limit reached|1731261600",
+      limit: { kind: "usage", resetAt },
+    });
+
+    const result = await runTask({} as any, secrets, 1, 42);
+
+    expect(result).toBe("halted");
+    for (const call of updateTaskMock.mock.calls) {
+      expect(call[2]).not.toHaveProperty("retry_count");
+      expect(call[2]).not.toMatchObject({ status: "failed" });
+    }
+    const events = recordEventMock.mock.calls.map((c) => c[2]);
+    expect(events).not.toContain("retry");
+    expect(events).not.toContain("failed");
+  });
+
+  it("puts the task back in the queue and records a rate_limited event with kind, resetAt and attempt", async () => {
+    runClaudeMock.mockResolvedValue({
+      success: false,
+      output: "rate limited",
+      limit: { kind: "rate", resetAt },
+    });
+
+    await runTask({} as any, secrets, 1, 42);
+
+    expect(releaseTaskLeaseMock).toHaveBeenCalledWith({}, 42);
+    const ev = recordEventMock.mock.calls.find((c) => c[2] === "rate_limited");
+    expect(ev).toBeDefined();
+    expect(ev![3]).toEqual({
+      kind: "rate",
+      resetAt: resetAt.toISOString(),
+      attempt: 2,
+    });
+  });
+
+  it("records resetAt as null when the limit carried no reset time", async () => {
+    runClaudeMock.mockResolvedValue({
+      success: false,
+      output: "overloaded",
+      limit: { kind: "overloaded", resetAt: null },
+    });
+
+    await runTask({} as any, secrets, 1, 42);
+
+    const ev = recordEventMock.mock.calls.find((c) => c[2] === "rate_limited");
+    expect(ev![3]).toMatchObject({ kind: "overloaded", resetAt: null });
+  });
+
+  it("does not fire the failed webhook", async () => {
+    runClaudeMock.mockResolvedValue({
+      success: false,
+      output: "limit",
+      limit: { kind: "usage", resetAt },
+    });
+
+    await runTask({} as any, secrets, 1, 42);
+
+    expect(triggerWebhooksMock).not.toHaveBeenCalled();
+  });
+
+  it("still records token usage from the limited run", async () => {
+    const usage = {
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+    };
+    runClaudeMock.mockResolvedValue({
+      success: false,
+      output: "limit",
+      usage,
+      limit: { kind: "usage", resetAt },
+    });
+
+    await runTask({} as any, secrets, 1, 42);
+
+    expect(recordTaskUsageMock).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ task_id: 42, usage })
+    );
+  });
+
+  it("reports the limit through the onLimit option", async () => {
+    const limit = { kind: "usage", resetAt };
+    runClaudeMock.mockResolvedValue({ success: false, output: "limit", limit });
+    const onLimit = jest.fn();
+
+    await runTask({} as any, secrets, 1, 42, { onLimit });
+
+    expect(onLimit).toHaveBeenCalledWith(limit);
+  });
+
+  it("still spends an attempt on a normal failure with no limit", async () => {
+    runClaudeMock.mockResolvedValue({ success: false, output: "boom", limit: null });
+    const onLimit = jest.fn();
+
+    const result = await runTask({} as any, secrets, 1, 42, { onLimit });
+
+    expect(result).toBe("failed");
+    expect(updateTaskMock).toHaveBeenCalledWith({}, 42, { retry_count: 2 });
+    expect(releaseTaskLeaseMock).not.toHaveBeenCalled();
+    expect(onLimit).not.toHaveBeenCalled();
+    expect(triggerWebhooksMock).toHaveBeenCalledWith({}, localFolderRepo, baseTask, "failed");
   });
 });

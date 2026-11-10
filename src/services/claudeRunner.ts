@@ -3,6 +3,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import {
+  ClaudeLimit,
+  LimitKind,
   NoteVisibility,
   ParsedAgentNote,
   TaskPayload,
@@ -214,6 +216,187 @@ function numberField(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
 }
 
+// Text patterns that mark a run as having stopped on a usage or rate limit
+// rather than a real failure. Checked in order and the first match decides
+// the kind, so the more specific usage-window phrasings sit ahead of the
+// generic rate-limit / status-code ones. Add new CLI phrasings here.
+export const LIMIT_PATTERNS: ReadonlyArray<{ kind: LimitKind; pattern: RegExp }> = [
+  { kind: "usage", pattern: /usage limit/i },
+  { kind: "usage", pattern: /hit your limit/i },
+  { kind: "usage", pattern: /\b(?:5-hour|five[- ]hour|weekly|session) limit\b/i },
+  { kind: "rate", pattern: /rate[ _-]?limit/i },
+  { kind: "rate", pattern: /\b429\b/ },
+  { kind: "overloaded", pattern: /overloaded/i },
+  { kind: "overloaded", pattern: /\b529\b/ },
+];
+
+// "Claude AI usage limit reached|1731261600" — epoch seconds (or ms) after a pipe.
+const EPOCH_RESET_RE = /\|\s*(\d{10,13})\b/;
+// "resets 3pm (America/Chicago)", "resets at 3:30 pm", "resets 15:00 (UTC)".
+const CLOCK_RESET_RE =
+  /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*([ap])\.?m\.?(?![a-z]))?(?:\s*\(([^)]+)\))?/i;
+
+export function classifyLimitText(text: string): LimitKind | null {
+  for (const { kind, pattern } of LIMIT_PATTERNS) {
+    if (pattern.test(text)) return kind;
+  }
+  return null;
+}
+
+// Pull a reset instant out of a limit message. Handles the pipe-epoch form
+// and a "resets <clock> (<IANA zone>)" form; a clock time that has already
+// passed today (in that zone) means the same time tomorrow. No zone means the
+// host's local zone. Returns null when nothing parseable is present or the
+// zone is unknown.
+export function parseLimitResetAt(
+  text: string,
+  now: Date = new Date()
+): Date | null {
+  const epoch = EPOCH_RESET_RE.exec(text);
+  if (epoch) {
+    const n = Number(epoch[1]);
+    return new Date(epoch[1].length >= 13 ? n : n * 1000);
+  }
+
+  const clock = CLOCK_RESET_RE.exec(text);
+  if (!clock) return null;
+  const [, hourRaw, minuteRaw, meridiem, zoneRaw] = clock;
+  // A bare "resets 3" is too ambiguous to act on — require am/pm or minutes.
+  if (!meridiem && minuteRaw === undefined) return null;
+
+  let hour = Number(hourRaw);
+  const minute = minuteRaw === undefined ? 0 : Number(minuteRaw);
+  if (minute > 59) return null;
+  if (meridiem) {
+    if (hour < 1 || hour > 12) return null;
+    hour = (hour % 12) + (meridiem.toLowerCase() === "p" ? 12 : 0);
+  } else if (hour > 23) {
+    return null;
+  }
+
+  const zone =
+    zoneRaw?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      second: "numeric",
+    });
+  } catch {
+    return null;
+  }
+
+  // Wall-clock reading of instant `t` in the zone, expressed as if it were UTC.
+  const wallAsUtc = (t: number): number => {
+    const p: Record<string, number> = {};
+    for (const part of fmt.formatToParts(new Date(t))) {
+      if (part.type !== "literal") p[part.type] = Number(part.value);
+    }
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  };
+  const offsetAt = (t: number): number => wallAsUtc(t) - (t - (t % 1000));
+
+  const nowMs = now.getTime();
+  const today = new Date(wallAsUtc(nowMs));
+  for (const dayOffset of [0, 1]) {
+    const guess = Date.UTC(
+      today.getUTCFullYear(),
+      today.getUTCMonth(),
+      today.getUTCDate() + dayOffset,
+      hour,
+      minute
+    );
+    // Re-check the offset at the candidate instant so a DST switch between
+    // now and the reset time doesn't skew the result by an hour.
+    const first = guess - offsetAt(guess);
+    const candidate = guess - offsetAt(first);
+    if (candidate > nowMs) return new Date(candidate);
+  }
+  return null;
+}
+
+// Decide whether a failed run ended on a usage / rate limit. Structured
+// stream-json signals win: a rejected `rate_limit_event`, the error text of
+// the final `result` event (is_error true), and synthetic assistant error
+// messages. Lines that are not JSON (stderr, entrypoint output, plain-text
+// logs) are scanned as the text fallback. Ordinary assistant/tool events are
+// deliberately not scanned — an agent working on code that mentions "rate
+// limit" or "429" must not be mistaken for a limited run, or the task would
+// never burn an attempt.
+export function detectLimit(
+  output: string,
+  now: Date = new Date()
+): ClaudeLimit | null {
+  if (!output) return null;
+
+  const texts: string[] = [];
+  let eventLimit: ClaudeLimit | null = null;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+
+    let parsed: unknown = undefined;
+    if (line[0] === "{") {
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = undefined;
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      texts.push(line);
+      continue;
+    }
+
+    const o = parsed as Record<string, unknown>;
+    if (o.type === "rate_limit_event") {
+      const info = (o.rate_limit_info ?? {}) as Record<string, unknown>;
+      if (info.status === "rejected") {
+        const resetsAt = info.resetsAt;
+        eventLimit = {
+          kind: "usage",
+          resetAt:
+            typeof resetsAt === "number" && resetsAt > 0
+              ? new Date(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt)
+              : null,
+        };
+      }
+    } else if (o.type === "result" && o.is_error === true) {
+      if (typeof o.result === "string") texts.push(o.result);
+      if (typeof o.error === "string") texts.push(o.error);
+      if (Array.isArray(o.errors)) {
+        for (const e of o.errors) if (typeof e === "string") texts.push(e);
+      }
+    } else if (o.type === "assistant" && typeof o.error === "string") {
+      texts.push(o.error);
+      const message = o.message as Record<string, unknown> | undefined;
+      if (message && Array.isArray(message.content)) {
+        for (const c of message.content as Array<Record<string, unknown>>) {
+          if (c && typeof c.text === "string") texts.push(c.text);
+        }
+      }
+    }
+  }
+
+  const text = texts.join("\n");
+  if (eventLimit) {
+    return {
+      kind: eventLimit.kind,
+      resetAt: eventLimit.resetAt ?? parseLimitResetAt(text, now),
+    };
+  }
+  const kind = classifyLimitText(text);
+  if (!kind) return null;
+  return { kind, resetAt: parseLimitResetAt(text, now) };
+}
+
 export function parseNotesFromOutput(output: string): ParsedAgentNote[] {
   const notes: ParsedAgentNote[] = [];
   for (const match of output.matchAll(NOTES_BLOCK_RE)) {
@@ -288,6 +471,15 @@ export function parseNotesFromOutput(output: string): ParsedAgentNote[] {
   return notes;
 }
 
+export interface ClaudeRunResult {
+  success: boolean;
+  output: string;
+  notes: ParsedAgentNote[];
+  usage: TokenUsage | null;
+  // Set only on a failed run that stopped on a usage / rate limit.
+  limit?: ClaudeLimit | null;
+}
+
 export function runClaudeOnTask(options: {
   workDir: string;
   taskPayload: TaskPayload;
@@ -302,12 +494,7 @@ export function runClaudeOnTask(options: {
   // taskRunner via resolveTaskModel). Forwarded to the CLI as `--model <id>`
   // so each run targets the user-selected model rather than the CLI default.
   model?: string;
-}): Promise<{
-  success: boolean;
-  output: string;
-  notes: ParsedAgentNote[];
-  usage: TokenUsage | null;
-}> {
+}): Promise<ClaudeRunResult> {
   const {
     workDir,
     taskPayload,
@@ -389,12 +576,7 @@ ${NOTES_PROTOCOL_DOC}`;
     let output = "";
     let settled = false;
 
-    const settle = (result: {
-      success: boolean;
-      output: string;
-      notes: ParsedAgentNote[];
-      usage: TokenUsage | null;
-    }) => {
+    const settle = (result: ClaudeRunResult) => {
       if (settled) return;
       settled = true;
       if (logStream) {
@@ -523,7 +705,14 @@ ${NOTES_PROTOCOL_DOC}`;
       if (code === 0) {
         settle({ success: true, output, notes, usage });
       } else {
-        settle({ success: false, output, notes, usage });
+        const limit = detectLimit(output);
+        if (limit) {
+          console.log(
+            `[claudeRunner] Task #${taskPayload.task.id} stopped on a ${limit.kind} limit` +
+              (limit.resetAt ? ` (resets ${limit.resetAt.toISOString()})` : "")
+          );
+        }
+        settle({ success: false, output, notes, usage, limit });
       }
     });
 

@@ -15,7 +15,11 @@ import * as os from "os";
 import * as path from "path";
 import {
   CLAUDE_TOKEN_ENV,
+  LIMIT_PATTERNS,
+  classifyLimitText,
+  detectLimit,
   missingClaudeTokenError,
+  parseLimitResetAt,
   parseNotesFromOutput,
   parseUsageFromOutput,
   runClaudeOnTask,
@@ -1416,5 +1420,221 @@ describe("missingClaudeTokenError", () => {
     const msg = missingClaudeTokenError();
     expect(msg).toContain(CLAUDE_TOKEN_ENV);
     expect(msg).toMatch(/claude setup-token/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task #787: recognising usage / rate limits so the task runner can wait them
+// out instead of spending an attempt.
+// ---------------------------------------------------------------------------
+describe("detectLimit", () => {
+  // 12:00 in America/Chicago (CST, UTC-6).
+  const now = new Date("2026-11-10T18:00:00Z");
+
+  function resultEvent(text: string): string {
+    return JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: text,
+    });
+  }
+
+  it.each([
+    ["Claude AI usage limit reached|1731261600", "usage"],
+    ["You've hit your limit · resets 3pm (America/Chicago)", "usage"],
+    ["API Error: Rate limit exceeded", "rate"],
+    ['API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}', "rate"],
+    ["Request failed with status 429", "rate"],
+    ['API Error: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', "overloaded"],
+    ["API Error: 529", "overloaded"],
+  ])("classifies %j from the final result event as %s", (text, kind) => {
+    const output = [
+      JSON.stringify({ type: "system", subtype: "init" }),
+      resultEvent(text),
+    ].join("\n");
+    expect(detectLimit(output, now)?.kind).toBe(kind);
+  });
+
+  it("falls back to plain-text output when there is no stream-json", () => {
+    expect(detectLimit("Error: Claude usage limit reached.", now)).toEqual({
+      kind: "usage",
+      resetAt: null,
+    });
+    expect(detectLimit("upstream returned 529", now)?.kind).toBe("overloaded");
+  });
+
+  it("returns null for a normal failure", () => {
+    const output = [
+      JSON.stringify({ type: "system", subtype: "init" }),
+      resultEvent("Error: tests failed"),
+    ].join("\n");
+    expect(detectLimit(output, now)).toBeNull();
+    expect(detectLimit("fatal: not a git repository", now)).toBeNull();
+    expect(detectLimit("", now)).toBeNull();
+  });
+
+  it("ignores limit words in ordinary assistant output (agent working on rate-limit code)", () => {
+    const output = [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [{ type: "text", text: "Adding a rate limit and handling 429 / usage limit errors" }],
+        },
+      }),
+      resultEvent("Error: tests failed"),
+    ].join("\n");
+    expect(detectLimit(output, now)).toBeNull();
+  });
+
+  it("reads a rejected rate_limit_event with its resetsAt epoch", () => {
+    const output = [
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", resetsAt: 1794340800, rateLimitType: "five_hour" },
+      }),
+      resultEvent("Error"),
+    ].join("\n");
+    expect(detectLimit(output, now)).toEqual({
+      kind: "usage",
+      resetAt: new Date(1794340800 * 1000),
+    });
+  });
+
+  it("ignores a rate_limit_event that was not rejected", () => {
+    const output = [
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "allowed_warning", resetsAt: 1794340800 },
+      }),
+      resultEvent("Error: tests failed"),
+    ].join("\n");
+    expect(detectLimit(output, now)).toBeNull();
+  });
+
+  it("reads a synthetic assistant error message", () => {
+    const output = JSON.stringify({
+      type: "assistant",
+      error: "rate_limit",
+      message: { content: [{ type: "text", text: "Claude AI usage limit reached|1794340800" }] },
+    });
+    expect(detectLimit(output, now)).toEqual({
+      kind: "usage",
+      resetAt: new Date(1794340800 * 1000),
+    });
+  });
+
+  it("parses the reset time carried by the limit message", () => {
+    expect(
+      detectLimit(resultEvent("You've hit your limit · resets 3pm (America/Chicago)"), now)
+    ).toEqual({ kind: "usage", resetAt: new Date("2026-11-10T21:00:00Z") });
+  });
+});
+
+describe("LIMIT_PATTERNS / classifyLimitText", () => {
+  it("is a single exported list covering every documented phrasing", () => {
+    for (const text of ["usage limit", "hit your limit", "rate limit", "429", "overloaded", "529"]) {
+      expect(LIMIT_PATTERNS.some((p) => p.pattern.test(text))).toBe(true);
+    }
+  });
+
+  it("prefers the usage kind when a message also mentions a status code", () => {
+    expect(classifyLimitText("429: usage limit reached")).toBe("usage");
+  });
+
+  it("returns null when nothing matches", () => {
+    expect(classifyLimitText("segmentation fault")).toBeNull();
+  });
+});
+
+describe("parseLimitResetAt", () => {
+  const now = new Date("2026-11-10T18:00:00Z"); // 12:00 CST
+
+  it("parses the pipe-epoch form (seconds)", () => {
+    expect(parseLimitResetAt("Claude AI usage limit reached|1731261600", now)).toEqual(
+      new Date(1731261600 * 1000)
+    );
+  });
+
+  it("parses the pipe-epoch form in milliseconds", () => {
+    expect(parseLimitResetAt("limit|1731261600000", now)).toEqual(
+      new Date(1731261600000)
+    );
+  });
+
+  it("parses a clock time later today in the given zone", () => {
+    expect(parseLimitResetAt("resets 3pm (America/Chicago)", now)).toEqual(
+      new Date("2026-11-10T21:00:00Z")
+    );
+  });
+
+  it("rolls a clock time already passed today over to tomorrow", () => {
+    expect(parseLimitResetAt("resets 9am (America/Chicago)", now)).toEqual(
+      new Date("2026-11-11T15:00:00Z")
+    );
+  });
+
+  it("handles minutes, 'at', dotted meridiem and 24-hour clocks", () => {
+    // 15:30 UTC has already passed at 18:00 UTC, so it means tomorrow.
+    expect(parseLimitResetAt("resets at 3:30 p.m. (UTC)", now)).toEqual(
+      new Date("2026-11-11T15:30:00Z")
+    );
+    expect(parseLimitResetAt("resets 19:15 (UTC)", now)).toEqual(
+      new Date("2026-11-10T19:15:00Z")
+    );
+  });
+
+  it("returns null when no reset time can be parsed", () => {
+    expect(parseLimitResetAt("Claude AI usage limit reached", now)).toBeNull();
+    expect(parseLimitResetAt("resets soon", now)).toBeNull();
+    expect(parseLimitResetAt("resets 3", now)).toBeNull();
+    expect(parseLimitResetAt("resets 13pm (UTC)", now)).toBeNull();
+    expect(parseLimitResetAt("resets 3pm (Not/AZone)", now)).toBeNull();
+  });
+});
+
+describe("runClaudeOnTask limit reporting", () => {
+  it("returns a limit when the container exits non-zero on a usage limit", async () => {
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child);
+
+    const promise = runClaudeOnTask({ workDir: tmpRoot, taskPayload: samplePayload });
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({ type: "result", is_error: true, result: "Claude AI usage limit reached|1794340800" }) + "\n"
+      )
+    );
+    child.emit("close", 1);
+    const result = await promise;
+
+    expect(result.success).toBe(false);
+    expect(result.limit).toEqual({ kind: "usage", resetAt: new Date(1794340800 * 1000) });
+  });
+
+  it("returns no limit for an ordinary non-zero exit", async () => {
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child);
+
+    const promise = runClaudeOnTask({ workDir: tmpRoot, taskPayload: samplePayload });
+    child.stderr.emit("data", Buffer.from("something broke\n"));
+    child.emit("close", 1);
+    const result = await promise;
+
+    expect(result.success).toBe(false);
+    expect(result.limit).toBeNull();
+  });
+
+  it("does not look for limits on a successful run", async () => {
+    const child = new FakeChild();
+    spawnMock.mockReturnValue(child);
+
+    const promise = runClaudeOnTask({ workDir: tmpRoot, taskPayload: samplePayload });
+    child.stdout.emit("data", Buffer.from("discussed the usage limit\n"));
+    child.emit("close", 0);
+    const result = await promise;
+
+    expect(result.success).toBe(true);
+    expect(result.limit).toBeUndefined();
   });
 });

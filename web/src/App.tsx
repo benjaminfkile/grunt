@@ -38,6 +38,7 @@ import type { SetupStatus } from "./api/types";
 import {
   ActiveWorkersPanel,
   WorkerModeChip,
+  UsagePauseChip,
   useWorkerStatus,
 } from "./pages/WorkerStatusBar";
 import {
@@ -145,6 +146,7 @@ export default function App() {
           <Typography variant="h6" component="h1" sx={{ flexGrow: 1 }}>
             grunt
           </Typography>
+          <UsagePauseChip status={status} />
           <WorkerModeChip status={status} error={error} />
           <ThemeToggle />
           {/* Planning chat disabled — see chat-related comments at top of file. */}

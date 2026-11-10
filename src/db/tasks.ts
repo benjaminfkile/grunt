@@ -199,6 +199,17 @@ export async function updateTask(
   return task;
 }
 
+// Hands a claimed task back to the queue without touching retry_count — the
+// same pending / no-lease state reclaimExpiredLeaseTasks leaves behind, minus
+// the spent attempt. Used when a run stops on a Claude usage / rate limit.
+export async function releaseTaskLease(db: Knex, id: number): Promise<void> {
+  await db<Task>("tasks").where({ id }).update({
+    status: "pending",
+    worker_id: null,
+    leased_until: null,
+  });
+}
+
 export async function deleteTask(db: Knex, id: number): Promise<void> {
   await db<Task>("tasks").where({ id }).delete();
 }

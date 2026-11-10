@@ -2,8 +2,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, waitFor, act } from "@testing-library/react";
 import {
   ActiveWorkersPanel,
+  UsagePauseChip,
   WorkerModeChip,
   formatLeaseExpiry,
+  formatResumeTime,
   useWorkerStatus,
 } from "../../pages/WorkerStatusBar";
 import type { WorkerStatus } from "../../api/types";
@@ -230,5 +232,67 @@ describe("useWorkerStatus", () => {
       expect(screen.getByTestId("probe-mode")).toHaveTextContent("orchestrator")
     );
     expect(screen.getByTestId("probe-error")).toHaveTextContent("none");
+  });
+});
+
+describe("UsagePauseChip", () => {
+  const base: WorkerStatus = {
+    mode: "worker",
+    this_worker_id: "host:1234",
+    active_workers: [],
+  };
+
+  it("renders nothing when the scheduler is not paused", () => {
+    const { container } = render(
+      <UsagePauseChip status={{ ...base, paused_until: null, pause_reason: null }} />
+    );
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("usage-pause-chip")).toBeNull();
+  });
+
+  it("renders nothing while status is loading", () => {
+    const { container } = render(<UsagePauseChip status={null} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("shows the reason and resume time while paused for a usage limit", () => {
+    const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    render(
+      <UsagePauseChip
+        status={{ ...base, paused_until: until, pause_reason: "usage" }}
+      />
+    );
+    const chip = screen.getByTestId("usage-pause-chip");
+    expect(chip).toHaveTextContent("Paused: usage limit, resumes");
+    expect(chip).toHaveTextContent(formatResumeTime(until));
+  });
+
+  it("labels a rate-limit pause", () => {
+    const until = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    render(
+      <UsagePauseChip status={{ ...base, paused_until: until, pause_reason: "rate" }} />
+    );
+    expect(screen.getByTestId("usage-pause-chip")).toHaveTextContent(
+      "Paused: rate limit"
+    );
+  });
+});
+
+describe("formatResumeTime", () => {
+  it("shows only the clock time for a resume later today", () => {
+    const now = new Date(2026, 10, 10, 9, 0);
+    const iso = new Date(2026, 10, 10, 15, 2).toISOString();
+    expect(formatResumeTime(iso, now)).toMatch(/3:02/);
+    expect(formatResumeTime(iso, now)).not.toMatch(/^[A-Za-z]{3} /);
+  });
+
+  it("prefixes the weekday for a resume on a later day", () => {
+    const now = new Date(2026, 10, 10, 23, 0);
+    const iso = new Date(2026, 10, 11, 3, 0).toISOString();
+    expect(formatResumeTime(iso, now)).toMatch(/^\S+ .*3:00/);
+  });
+
+  it("returns the input unchanged when it is not a valid date", () => {
+    expect(formatResumeTime("not-a-date")).toBe("not-a-date");
   });
 });

@@ -20,6 +20,17 @@ The first task you run after installing or updating Grunt triggers a local build
 
 Progress for this initial build is visible in the Grunt UI; tasks queued during the build start automatically as soon as the image is ready.
 
+## Task Retries and Claude Limits
+
+Each task gets up to 3 attempts. A failed Claude run spends one attempt and the task is retried on the next scheduler poll (`POLL_INTERVAL_SECONDS`, default 300); once the last attempt fails the task is marked `failed`.
+
+A run that stops because of a Claude usage limit, rate limit (429), or API overload (529) is not counted as a failure. Grunt detects the limit from the CLI's output, puts the task back in the queue without spending an attempt, records a `rate_limited` event in the task timeline, and pauses the scheduler:
+
+- If the limit message includes a reset time, no new work is claimed until that time plus 2 minutes.
+- If it doesn't, Grunt backs off for 5, 15, 30, then 60 minutes (capped at 60) on consecutive limits. A successful run resets the backoff.
+
+The pause is saved in the database, so restarting Grunt doesn't resume work early, and it clears itself once it expires. While paused, the header shows a chip such as "Paused: usage limit, resumes 3:02 PM", and `GET /api/system/worker-status` reports `paused_until` and `pause_reason`. The text patterns used for detection are in `LIMIT_PATTERNS` in `src/services/claudeRunner.ts`.
+
 ## Database
 
 Grunt uses an embedded SQLite database (via `better-sqlite3`). No external database server is required — the file is created automatically on first run inside the OS-standard user data directory:

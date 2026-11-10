@@ -11,6 +11,7 @@ import {
   getChildTasks,
   updateTask,
   deleteTask,
+  releaseTaskLease,
   resolveTaskModel,
   resolveTaskModelWithSource,
 } from "../src/db/tasks";
@@ -1216,6 +1217,22 @@ describe("updateTask", () => {
     expect(chain.update).toHaveBeenCalledWith({ status: "done" });
     expect(chain.returning).toHaveBeenCalledWith("*");
     expect(result).toBe(updated);
+  });
+});
+
+describe("releaseTaskLease", () => {
+  it("returns the task to pending with no lease and leaves retry_count alone", async () => {
+    const { knex, chain } = createMockKnex();
+    chain.update.mockResolvedValueOnce(1);
+
+    await releaseTaskLease(knex as any, 42);
+
+    expect(chain.where).toHaveBeenCalledWith({ id: 42 });
+    expect(chain.update).toHaveBeenCalledWith({
+      status: "pending",
+      worker_id: null,
+      leased_until: null,
+    });
   });
 });
 

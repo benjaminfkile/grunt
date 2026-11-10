@@ -183,6 +183,17 @@ export interface TokenUsage {
   cache_read_input_tokens: number;
 }
 
+// A Claude run that stopped on a usage or rate limit rather than a real
+// failure. `usage` is the plan's usage window, `rate` a 429-style throttle,
+// `overloaded` the API's 529. resetAt is null when the message carried no
+// parseable reset time; the scheduler falls back to backoff in that case.
+export type LimitKind = "usage" | "rate" | "overloaded";
+
+export interface ClaudeLimit {
+  kind: LimitKind;
+  resetAt: Date | null;
+}
+
 // ---- Webhooks (Phase 7: notify external systems on task state changes) ----
 // Per-repo Slack-compatible webhook endpoints. Delivery is fire-and-forget with
 // a small retry on 5xx responses; misconfigured URLs do not block the task
