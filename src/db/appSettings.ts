@@ -32,6 +32,10 @@ export async function setSetting(
   }
 }
 
+export async function deleteSetting(db: Knex, key: string): Promise<void> {
+  await db<AppSettingRow>("app_settings").where({ key }).delete();
+}
+
 export const PULL_WORKER_PAUSED_KEY = "pull_worker_paused";
 
 export async function isPullWorkerPaused(db: Knex): Promise<boolean> {

@@ -1,5 +1,6 @@
 import {
   PULL_WORKER_PAUSED_KEY,
+  deleteSetting,
   getSetting,
   isPullWorkerPaused,
   setPullWorkerPaused,
@@ -8,7 +9,7 @@ import {
 
 function createMockKnex() {
   const chain: Record<string, jest.Mock> = {};
-  const methods = ["where", "insert", "update", "first"];
+  const methods = ["where", "insert", "update", "first", "delete"];
   for (const m of methods) {
     chain[m] = jest.fn().mockReturnThis();
   }
@@ -62,6 +63,18 @@ describe("setSetting", () => {
       expect.objectContaining({ value: "new" })
     );
     expect(chain.insert).not.toHaveBeenCalled();
+  });
+});
+
+describe("deleteSetting", () => {
+  it("removes the row for the given key", async () => {
+    const { knex, chain } = createMockKnex();
+
+    await deleteSetting(knex as any, "k");
+
+    expect(knex).toHaveBeenCalledWith("app_settings");
+    expect(chain.where).toHaveBeenCalledWith({ key: "k" });
+    expect(chain.delete).toHaveBeenCalled();
   });
 });
 

@@ -11,7 +11,7 @@ import TableBody from "@mui/material/TableBody";
 import TableRow from "@mui/material/TableRow";
 import TableCell from "@mui/material/TableCell";
 import { systemApi } from "../api/client";
-import type { WorkerStatus } from "../api/types";
+import type { PauseReason, WorkerStatus } from "../api/types";
 
 const REFRESH_MS = 15000;
 
@@ -103,6 +103,48 @@ export function WorkerModeChip({ status, error }: WorkerModeChipProps) {
       />
     </Tooltip>
   );
+}
+
+const PAUSE_REASON_LABELS: Record<PauseReason, string> = {
+  usage: "usage limit",
+  rate: "rate limit",
+  overloaded: "API overloaded",
+};
+
+interface UsagePauseChipProps {
+  status: WorkerStatus | null;
+}
+
+// Shown while the scheduler is waiting out a Claude usage / rate limit — no
+// task is claimed until the resume time, and no attempt is spent meanwhile.
+export function UsagePauseChip({ status }: UsagePauseChipProps) {
+  if (!status?.paused_until) return null;
+
+  const reason = PAUSE_REASON_LABELS[status.pause_reason ?? "usage"] ?? "usage limit";
+  const label = `Paused: ${reason}, resumes ${formatResumeTime(status.paused_until)}`;
+
+  return (
+    <Tooltip title="Claude reported a usage or rate limit. Task claiming resumes automatically; queued tasks keep their attempts.">
+      <Chip
+        size="small"
+        label={label}
+        color="warning"
+        variant="outlined"
+        sx={{ mr: 1 }}
+        aria-label={label}
+        data-testid="usage-pause-chip"
+      />
+    </Tooltip>
+  );
+}
+
+// "3:02 PM" today, "Wed 3:02 PM" on a later day.
+export function formatResumeTime(iso: string, now: Date = new Date()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return time;
+  return `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
 }
 
 interface ActiveWorkersPanelProps {

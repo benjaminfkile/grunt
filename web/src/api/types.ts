@@ -302,10 +302,15 @@ export interface ActiveWorker {
   is_self: boolean;
 }
 
+export type PauseReason = "usage" | "rate" | "overloaded";
+
 export interface WorkerStatus {
   mode: WorkerMode;
   this_worker_id: string | null;
   active_workers: ActiveWorker[];
+  // Set while the scheduler waits out a Claude usage / rate limit.
+  paused_until?: string | null;
+  pause_reason?: PauseReason | null;
 }
 
 export interface DockerStatus {

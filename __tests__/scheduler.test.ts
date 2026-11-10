@@ -8,6 +8,7 @@ jest.mock("../src/db/tasks", () => ({
   claimNextPendingLeafTask: jest.fn(),
   autoCompleteParentTasks: jest.fn(),
   hasActiveLeasedTask: jest.fn(),
+  reclaimExpiredLeaseTasks: jest.fn(),
 }));
 
 jest.mock("../src/db/taskEvents", () => ({
@@ -34,8 +35,30 @@ jest.mock("../src/db/settings", () => ({
   getSettings: jest.fn(),
 }));
 
+// app_settings stand-in for the usage-limit pause. The real usagePause module
+// runs on top of it, so these tests see exactly what would be persisted.
+const mockAppSettings = new Map<string, string>();
+jest.mock("../src/db/appSettings", () => ({
+  getSetting: jest.fn(async (_db: unknown, key: string) => mockAppSettings.get(key)),
+  setSetting: jest.fn(async (_db: unknown, key: string, value: string) => {
+    mockAppSettings.set(key, value);
+  }),
+  deleteSetting: jest.fn(async (_db: unknown, key: string) => {
+    mockAppSettings.delete(key);
+  }),
+}));
+
 import { getActiveRepos } from "../src/db/repos";
-import { claimNextPendingLeafTask, hasActiveLeasedTask } from "../src/db/tasks";
+import {
+  claimNextPendingLeafTask,
+  hasActiveLeasedTask,
+  reclaimExpiredLeaseTasks,
+} from "../src/db/tasks";
+import { runTask } from "../src/services/taskRunner";
+import {
+  USAGE_PAUSE_KEY,
+  resetUsagePauseStateForTests,
+} from "../src/services/usagePause";
 import { recordEvent } from "../src/db/taskEvents";
 import { getWeeklyTokens } from "../src/db/usageAggregations";
 import { getSettings } from "../src/db/settings";
@@ -43,6 +66,7 @@ import {
   buildWorkQueue,
   WORKER_ID,
   evaluateCapStatus,
+  runCycle,
 } from "../src/services/scheduler";
 
 const getActiveReposMock = getActiveRepos as jest.Mock;
@@ -500,5 +524,156 @@ describe("evaluateCapStatus", () => {
     const fixed = new Date("2026-04-26T12:00:00.000Z");
     await evaluateCapStatus({} as any, fixed);
     expect(getWeeklyTokensMock).toHaveBeenCalledWith({}, fixed);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task #787: when a run stops on a Claude usage / rate limit the scheduler
+// pauses — no claims until the reset time (+2 min slack) or the backoff delay
+// — and the pause is persisted in app_settings.
+// ---------------------------------------------------------------------------
+describe("runCycle usage-limit pause", () => {
+  const runTaskMock = runTask as jest.Mock;
+  const reclaimMock = reclaimExpiredLeaseTasks as jest.Mock;
+  const secrets: any = { IS_WORKER: "true" };
+  const T0 = new Date("2026-11-10T18:00:00Z");
+  const min = (n: number) => n * 60 * 1000;
+  let logSpy: jest.SpyInstance;
+
+  function at(ms: number) {
+    jest.setSystemTime(new Date(T0.getTime() + ms));
+  }
+
+  function storedPause(): { pausedUntil: string; kind: string } | undefined {
+    const raw = mockAppSettings.get(USAGE_PAUSE_KEY);
+    return raw ? JSON.parse(raw) : undefined;
+  }
+
+  // runTask stub that reports a limit through onLimit and halts, like the
+  // real taskRunner does.
+  function limitedRun(limit: { kind: string; resetAt: Date | null }) {
+    return async (_db: unknown, _s: unknown, _r: number, _t: number, opts: any) => {
+      opts?.onLimit?.(limit);
+      return "halted";
+    };
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    at(0);
+    mockAppSettings.clear();
+    resetUsagePauseStateForTests();
+    runTaskMock.mockReset();
+    reclaimMock.mockReset().mockResolvedValue({ resetToPending: 0, markedFailed: 0 });
+    getActiveReposMock.mockResolvedValue([{ id: 1, on_parent_child_fail: "fail" }]);
+    claimMock.mockImplementation(async () => ({ id: 100 }));
+    recordEventMock.mockResolvedValue(undefined);
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    logSpy.mockRestore();
+  });
+
+  it("claims nothing until the parsed reset time plus slack, then resumes", async () => {
+    const resetAt = new Date(T0.getTime() + min(60));
+    runTaskMock.mockImplementationOnce(limitedRun({ kind: "usage", resetAt }));
+
+    await runCycle({} as any, secrets, 300);
+    expect(runTaskMock).toHaveBeenCalledTimes(1);
+    expect(storedPause()).toEqual({
+      pausedUntil: new Date(resetAt.getTime() + min(2)).toISOString(),
+      kind: "usage",
+    });
+
+    // Inside the window: no claims, but lease reclaim still runs.
+    claimMock.mockClear();
+    reclaimMock.mockClear();
+    at(min(61));
+    await runCycle({} as any, secrets, 300);
+    expect(claimMock).not.toHaveBeenCalled();
+    expect(runTaskMock).toHaveBeenCalledTimes(1);
+    expect(reclaimMock).toHaveBeenCalled();
+    expect(logSpy).toHaveBeenCalledWith(
+      `[scheduler] Paused for usage limit until ${new Date(T0.getTime() + min(62)).toISOString()}`
+    );
+
+    // Past reset + slack: claims resume and the stored pause is cleared.
+    runTaskMock.mockResolvedValueOnce("success");
+    at(min(62));
+    await runCycle({} as any, secrets, 300);
+    expect(claimMock).toHaveBeenCalled();
+    expect(runTaskMock).toHaveBeenCalledTimes(2);
+    expect(storedPause()).toBeUndefined();
+  });
+
+  it("uses 5, 15, 30, 60, 60 minute backoff for limits without a reset time, reset by a successful run", async () => {
+    const limit = { kind: "rate", resetAt: null };
+    let clock = 0;
+    const delays: number[] = [];
+
+    for (let i = 0; i < 5; i++) {
+      runTaskMock.mockImplementationOnce(limitedRun(limit));
+      at(clock);
+      await runCycle({} as any, secrets, 300);
+      const until = new Date(storedPause()!.pausedUntil).getTime();
+      delays.push(until - (T0.getTime() + clock));
+
+      // One minute before expiry the scheduler is still paused.
+      claimMock.mockClear();
+      at(until - T0.getTime() - min(1));
+      await runCycle({} as any, secrets, 300);
+      expect(claimMock).not.toHaveBeenCalled();
+
+      clock = until - T0.getTime();
+    }
+    expect(delays).toEqual([5, 15, 30, 60, 60].map(min));
+
+    // A successful run resets the backoff to the first step.
+    runTaskMock.mockResolvedValueOnce("success");
+    at(clock);
+    await runCycle({} as any, secrets, 300);
+    expect(storedPause()).toBeUndefined();
+
+    runTaskMock.mockImplementationOnce(limitedRun(limit));
+    clock += min(1);
+    at(clock);
+    await runCycle({} as any, secrets, 300);
+    expect(new Date(storedPause()!.pausedUntil).getTime()).toBe(
+      T0.getTime() + clock + min(5)
+    );
+  });
+
+  it("honours a pause persisted by a previous process (restart does not resume early)", async () => {
+    mockAppSettings.set(
+      USAGE_PAUSE_KEY,
+      JSON.stringify({
+        pausedUntil: new Date(T0.getTime() + min(30)).toISOString(),
+        kind: "usage",
+      })
+    );
+
+    await runCycle({} as any, secrets, 300);
+    expect(claimMock).not.toHaveBeenCalled();
+    expect(runTaskMock).not.toHaveBeenCalled();
+
+    runTaskMock.mockResolvedValueOnce("success");
+    at(min(30));
+    await runCycle({} as any, secrets, 300);
+    expect(claimMock).toHaveBeenCalled();
+    expect(mockAppSettings.has(USAGE_PAUSE_KEY)).toBe(false);
+  });
+
+  it("does not pause after a normal failure", async () => {
+    runTaskMock.mockResolvedValueOnce("failed");
+
+    await runCycle({} as any, secrets, 300);
+    expect(storedPause()).toBeUndefined();
+
+    claimMock.mockClear();
+    runTaskMock.mockResolvedValueOnce("success");
+    await runCycle({} as any, secrets, 300);
+    expect(claimMock).toHaveBeenCalled();
   });
 });

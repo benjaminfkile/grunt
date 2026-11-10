@@ -45,6 +45,13 @@ jest.mock("../src/services/scheduler", () => {
 });
 import { WORKER_ID, evaluateCapStatus } from "../src/services/scheduler";
 
+jest.mock("../src/services/usagePause", () => ({
+  getUsagePause: jest.fn(),
+  enterUsagePause: jest.fn(),
+  noteSuccessfulRun: jest.fn(),
+}));
+import { getUsagePause } from "../src/services/usagePause";
+
 const ORIGINAL_IS_WORKER = process.env.IS_WORKER;
 
 beforeEach(() => {
@@ -61,6 +68,7 @@ beforeEach(() => {
     error: null,
     lastCheckedAt: null,
   });
+  (getUsagePause as jest.Mock).mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -72,6 +80,33 @@ afterEach(() => {
 });
 
 describe("systemRouter GET /api/system/worker-status", () => {
+  it("reports paused_until and pause_reason as null when no usage-limit pause is active", async () => {
+    process.env.IS_WORKER = "true";
+    (getActiveWorkers as jest.Mock).mockResolvedValue([]);
+
+    const res = await request(app).get("/api/system/worker-status");
+
+    expect(res.status).toBe(200);
+    expect(res.body.paused_until).toBeNull();
+    expect(res.body.pause_reason).toBeNull();
+  });
+
+  it("reports the usage-limit pause while the scheduler is waiting one out", async () => {
+    process.env.IS_WORKER = "true";
+    (getActiveWorkers as jest.Mock).mockResolvedValue([]);
+    const until = new Date("2026-11-10T21:02:00Z");
+    (getUsagePause as jest.Mock).mockResolvedValue({
+      pausedUntil: until,
+      kind: "usage",
+    });
+
+    const res = await request(app).get("/api/system/worker-status");
+
+    expect(res.status).toBe(200);
+    expect(res.body.paused_until).toBe(until.toISOString());
+    expect(res.body.pause_reason).toBe("usage");
+  });
+
   it("reports orchestrator mode and an empty active_workers list when no workers are leased", async () => {
     process.env.IS_WORKER = "false";
     (getActiveWorkers as jest.Mock).mockResolvedValue([]);
