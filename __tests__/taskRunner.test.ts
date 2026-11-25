@@ -369,7 +369,7 @@ describe("runTask lease renewal heartbeat", () => {
     created_at: new Date(),
   };
 
-  it("renews the lease every 60s while runClaudeOnTask is in flight, with a 30-minute extension", async () => {
+  it("renews the lease every 60s while runClaudeOnTask is in flight, with a 60-minute extension", async () => {
     jest.useFakeTimers();
     try {
       getTaskByIdMock.mockResolvedValue(baseTask);
@@ -403,11 +403,11 @@ describe("runTask lease renewal heartbeat", () => {
       // First heartbeat tick.
       await jest.advanceTimersByTimeAsync(60_000);
       expect(renewTaskLeaseMock).toHaveBeenCalledTimes(1);
-      // Renewal extends by 30 minutes (1800 seconds).
+      // Renewal extends by 60 minutes (3600 seconds).
       expect(renewTaskLeaseMock).toHaveBeenLastCalledWith(
         expect.anything(),
         42,
-        1800
+        3600
       );
 
       // Two more ticks (3 total).
@@ -652,6 +652,24 @@ describe("runTask event emission", () => {
     expect(result).toBe("failed");
     expect(recordedEvents()).toContain("retry");
     expect(recordedEvents()).not.toContain("failed");
+  });
+
+  it("hands a task back as pending with no lease after a non-final failure (so the lease reclaim never counts it again)", async () => {
+    getTaskByIdMock.mockResolvedValue(baseTask);
+    getRepoByIdMock.mockResolvedValue(localFolderRepo);
+    getCriteriaMock.mockResolvedValue([]);
+    runClaudeMock.mockResolvedValue({ success: false, output: "boom" });
+    updateTaskMock.mockResolvedValue(baseTask);
+
+    const secrets: any = { REPOS_PATH: "/tmp" };
+    await runTask({} as any, secrets, 1, 42);
+
+    expect(updateTaskMock).toHaveBeenCalledWith(expect.anything(), 42, {
+      retry_count: 1,
+      status: "pending",
+      worker_id: null,
+      leased_until: null,
+    });
   });
 
   it("records a 'failed' event and a status_change to 'failed' when the final attempt fails", async () => {

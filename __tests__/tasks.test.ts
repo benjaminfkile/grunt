@@ -176,7 +176,7 @@ describe("reconcileOrphanedTasks", () => {
     // Only reclaims this specific worker's tasks — not any worker_id (no wildcard)
     expect(sub.where).toHaveBeenCalledWith("worker_id", "host:123");
     expect(sub.orWhereNull).toHaveBeenCalledWith("leased_until");
-    expect(sub.orWhere).toHaveBeenCalledWith("leased_until", "<", expect.any(String));
+    expect(sub.orWhere).toHaveBeenCalledWith("leased_until", "<", expect.any(Number));
   });
 });
 
@@ -1012,7 +1012,7 @@ describe("hasActiveLeasedTask", () => {
     expect(chain.andWhere).toHaveBeenCalledWith(
       "leased_until",
       ">=",
-      expect.any(String)
+      expect.any(Number)
     );
     expect(result).toBe(true);
   });
@@ -1036,7 +1036,7 @@ describe("hasActiveLeasedTask", () => {
     expect(chain.andWhere).toHaveBeenCalledWith(
       "leased_until",
       ">=",
-      fixed.toISOString()
+      fixed.getTime()
     );
   });
 });

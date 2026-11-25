@@ -14,7 +14,7 @@ import { refreshDockerState } from "./dockerProbe";
 import { getWeeklyTokens } from "../db/usageAggregations";
 import { getSettings } from "../db/settings";
 
-const LEASE_SECONDS = 30 * 60;
+const LEASE_SECONDS = 60 * 60;
 const MAX_ATTEMPTS = 3;
 
 export const WORKER_ID = `${os.hostname()}:${process.pid}`;

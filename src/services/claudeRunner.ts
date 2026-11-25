@@ -11,7 +11,7 @@ import {
 import { RUNNER_IMAGE_NAME } from "./imageBuilder";
 import { MountSpec } from "./mountManifest";
 
-const TIMEOUT_MS = 1_800_000;
+const TIMEOUT_MS = 3_600_000;
 const CONTAINER_WORKSPACE = "/workspace";
 
 // The container's `claude` CLI authenticates with the long-lived OAuth token
@@ -510,7 +510,7 @@ ${NOTES_PROTOCOL_DOC}`;
       child.kill();
       settle({
         success: false,
-        output: "Timed out after 30 minutes",
+        output: `Timed out after ${TIMEOUT_MS / 60_000} minutes`,
         notes: [],
         usage: null,
       });

@@ -32,7 +32,7 @@ import { ensureRunnerImage } from "./imageBuilder";
 import { refreshDockerState } from "./dockerProbe";
 
 const MAX_ATTEMPTS = 3;
-const LEASE_SECONDS = 30 * 60;
+const LEASE_SECONDS = 60 * 60;
 const LEASE_RENEWAL_INTERVAL_MS = 60 * 1000;
 
 export async function runTask(
@@ -392,7 +392,15 @@ async function runTaskBody(
     console.error(`[taskRunner] Claude failed on attempt ${attempt} for task #${task.id}:\n${claudeOutput}`);
 
     if (attempt < MAX_ATTEMPTS) {
-      await updateTask(db, task.id, { retry_count: attempt });
+      // Hand the task back as pending with no lease, so the next cycle
+      // claims it for the next attempt. Left 'active', it waited for the
+      // lease reclaim, which counted the same failure a second time.
+      await updateTask(db, task.id, {
+        retry_count: attempt,
+        status: "pending",
+        worker_id: null,
+        leased_until: null,
+      });
       await recordEvent(db, task.id, "retry", {
         attempt,
         next_attempt: attempt + 1,

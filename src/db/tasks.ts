@@ -189,6 +189,8 @@ export async function updateTask(
       | "log_path"
       | "requires_approval"
       | "model"
+      | "worker_id"
+      | "leased_until"
     >
   >
 ): Promise<Task> {
@@ -203,6 +205,11 @@ export async function deleteTask(db: Knex, id: number): Promise<void> {
   await db<Task>("tasks").where({ id }).delete();
 }
 
+// leased_until is stored as epoch milliseconds (knex writes a Date as a
+// number in SQLite). Compare it against numbers, never ISO strings: SQLite
+// sorts every number before every string, so a string comparison makes every
+// lease look expired.
+
 // Strict single-task guard (task #29). True when any task, in any repo, is
 // currently 'active' with a still-valid lease — i.e. some worker owns it and
 // is presumed alive. The scheduler uses this at the start of each cycle to
@@ -216,7 +223,7 @@ export async function hasActiveLeasedTask(
 ): Promise<boolean> {
   const row = await db<Task>("tasks")
     .where({ status: "active" })
-    .andWhere("leased_until", ">=", now.toISOString())
+    .andWhere("leased_until", ">=", now.getTime())
     .first();
   return row !== undefined;
 }
@@ -225,7 +232,7 @@ export async function reconcileOrphanedTasks(
   db: Knex,
   workerId: string
 ): Promise<number> {
-  const now = new Date().toISOString();
+  const now = Date.now();
   return db<Task>("tasks")
     .where("status", "active")
     .andWhere((b) =>
@@ -260,7 +267,7 @@ export async function reclaimExpiredLeaseTasks(
   maxAttempts: number,
   graceSeconds = 5
 ): Promise<ReclaimResult> {
-  const cutoff = new Date(Date.now() - graceSeconds * 1000).toISOString();
+  const cutoff = Date.now() - graceSeconds * 1000;
 
   const staleTasks = await db<Task>("tasks")
     .where({ repo_id: repoId, status: "active" })
@@ -458,13 +465,13 @@ export async function claimNextPendingLeafTask(
     const chosen = dfsOrder.find(isEligible);
     if (!chosen) return undefined;
 
-    const expiry = new Date(Date.now() + leaseSeconds * 1000).toISOString();
+    const expiry = new Date(Date.now() + leaseSeconds * 1000);
     const [updated] = await trx<Task>("tasks")
       .where({ id: chosen.id })
       .update({
         status: "active",
         worker_id: workerId,
-        leased_until: new Date(expiry),
+        leased_until: expiry,
       })
       .returning("*");
     return updated;

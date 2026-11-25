@@ -165,14 +165,14 @@ describe("buildWorkQueue", () => {
     expect(queue).toEqual([{ repoId: 2, taskId: 200 }]);
   });
 
-  it("defaults to the module-level WORKER_ID and 30-minute lease when no overrides are passed", async () => {
+  it("defaults to the module-level WORKER_ID and 60-minute lease when no overrides are passed", async () => {
     getActiveReposMock.mockResolvedValueOnce([{ id: 1 }]);
     claimMock.mockResolvedValueOnce({ id: 100 });
 
     const fakeDb = {} as any;
     await buildWorkQueue(fakeDb);
 
-    expect(claimMock).toHaveBeenCalledWith(fakeDb, 1, WORKER_ID, 30 * 60);
+    expect(claimMock).toHaveBeenCalledWith(fakeDb, 1, WORKER_ID, 60 * 60);
   });
 
   it("records exactly one 'claimed' event for the single task claimed this cycle", async () => {
